@@ -1,0 +1,299 @@
+name: Build OpenWrt image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "OpenWrt version to build (defaults to config/build.env)"
+        required: false
+        type: string
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "bld_openwrt.sh"
+      - "config/**"
+      - "defaults/**"
+      - ".github/workflows/build-openwrt.yml"
+      - "README.md"
+  pull_request:
+    paths:
+      - "bld_openwrt.sh"
+      - "config/**"
+      - "defaults/**"
+      - ".github/workflows/build-openwrt.yml"
+  schedule:
+    # Optional version-check/build-if-needed. Cron timing is not relied upon.
+    - cron: "17 6 * * *"
+
+concurrency:
+  group: openwrt-build-${{ github.workflow }}-${{ github.ref }}-${{ inputs.version || github.sha }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CONFIG_ENV: config/build.env
+
+jobs:
+  resolve:
+    name: Resolve build config
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.cfg.outputs.version }}
+      target: ${{ steps.cfg.outputs.target }}
+      profile: ${{ steps.cfg.outputs.profile }}
+      filesystem: ${{ steps.cfg.outputs.filesystem }}
+      stable_name: ${{ steps.cfg.outputs.stable_name }}
+      should_build: ${{ steps.decide.outputs.should_build }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read config
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$CONFIG_ENV"
+          VERSION="${INPUT_VERSION:-$OPENWRT_VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "target=$OPENWRT_TARGET" >> "$GITHUB_OUTPUT"
+          echo "profile=$OPENWRT_PROFILE" >> "$GITHUB_OUTPUT"
+          echo "filesystem=$OPENWRT_FILESYSTEM" >> "$GITHUB_OUTPUT"
+          echo "stable_name=$STABLE_IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved: version=$VERSION target=$OPENWRT_TARGET profile=$OPENWRT_PROFILE fs=$OPENWRT_FILESYSTEM"
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+
+      - name: Decide whether to build
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.cfg.outputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # PR validation: build only (no publish) and never for forks.
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "${{ github.event.pull_request.head.repo.fork }}" == "true" ]]; then
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "Fork PR: skipping build (no secrets/publish policy)."
+              exit 0
+            fi
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Scheduled run: version-check/build-if-needed.
+          # Skip if a published (non-draft) release already exists for this exact version tag prefix.
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            EXISTING=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,name,isDraft,isPrerelease \
+              --jq "[.[] | select((.isDraft==false) and (.tagName | startswith(\"openwrt-${VERSION}-\")))] | length")
+            if [[ "${EXISTING:-0}" -gt 0 ]]; then
+              echo "Found existing release(s) for openwrt-${VERSION}-*. Skipping scheduled build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "No existing release for version ${VERSION}; scheduled build will run."
+          fi
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build image
+    runs-on: ubuntu-latest
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    outputs:
+      request_hash: ${{ steps.build.outputs.request_hash }}
+      image_name: ${{ steps.build.outputs.image_name }}
+      stable_image_name: ${{ steps.build.outputs.stable_image_name }}
+      image_sha256: ${{ steps.build.outputs.image_sha256 }}
+      image_size: ${{ steps.build.outputs.image_size }}
+      version: ${{ steps.build.outputs.version }}
+      target: ${{ steps.build.outputs.target }}
+      profile: ${{ steps.build.outputs.profile }}
+      short_hash: ${{ steps.build.outputs.short_hash }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show tool versions
+        run: |
+          set -euo pipefail
+          curl --version | head -n 1
+          jq --version
+
+      - name: Build via ASU
+        id: build
+        shell: bash
+        env:
+          OPENWRT_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          chmod +x ./bld_openwrt.sh
+          ./bld_openwrt.sh "$OPENWRT_VERSION"
+
+          MANIFEST="download/build-manifest.json"
+          test -f "$MANIFEST"
+
+          REQUEST_HASH=$(jq -r '.request_hash' "$MANIFEST")
+          IMAGE_NAME=$(jq -r '.image_name' "$MANIFEST")
+          STABLE_IMAGE_NAME=$(jq -r '.stable_image_name' "$MANIFEST")
+          IMAGE_SHA256=$(jq -r '.sha256' "$MANIFEST")
+          IMAGE_SIZE=$(jq -r '.size' "$MANIFEST")
+          VERSION=$(jq -r '.version' "$MANIFEST")
+          TARGET=$(jq -r '.target' "$MANIFEST")
+          PROFILE=$(jq -r '.profile' "$MANIFEST")
+          SHORT_HASH="${REQUEST_HASH:0:12}"
+
+          {
+            echo "request_hash=$REQUEST_HASH"
+            echo "image_name=$IMAGE_NAME"
+            echo "stable_image_name=$STABLE_IMAGE_NAME"
+            echo "image_sha256=$IMAGE_SHA256"
+            echo "image_size=$IMAGE_SIZE"
+            echo "version=$VERSION"
+            echo "target=$TARGET"
+            echo "profile=$PROFILE"
+            echo "short_hash=$SHORT_HASH"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## OpenWrt build"
+            echo ""
+            echo "- Version: \`$VERSION\`"
+            echo "- Target/profile: \`$TARGET/$PROFILE\`"
+            echo "- Request hash: \`$REQUEST_HASH\`"
+            echo "- Image: \`$IMAGE_NAME\`"
+            echo "- SHA256: \`$IMAGE_SHA256\`"
+            echo "- Size: \`$IMAGE_SIZE\` bytes"
+            echo ""
+            echo "### Packages"
+            echo ""
+            jq -r '.packages[] | "- \(.)"' "$MANIFEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-image-${{ steps.build.outputs.version }}-${{ steps.build.outputs.short_hash }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            download/${{ steps.build.outputs.request_hash }}/${{ steps.build.outputs.image_name }}
+            download/${{ steps.build.outputs.request_hash }}/${{ steps.build.outputs.stable_image_name }}
+            download/${{ steps.build.outputs.request_hash }}/sha256sums.txt
+            download/${{ steps.build.outputs.request_hash }}/build-manifest.json
+            download/${{ steps.build.outputs.request_hash }}/build.env
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [resolve, build]
+    # Publish only for trusted push/manual/schedule runs on the repo itself (not PRs, not forks).
+    if: >
+      needs.build.result == 'success' &&
+      github.event_name != 'pull_request' &&
+      github.repository == github.event.repository.full_name
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout (for release notes context only)
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: openwrt-image-${{ needs.build.outputs.version }}-${{ needs.build.outputs.short_hash }}
+          path: release-assets
+
+      - name: Prepare release assets
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Flatten artifact directory (download-artifact preserves paths)
+          find release-assets -type f -print
+          MANIFEST=$(find release-assets -name build-manifest.json | head -n 1)
+          CHECKSUMS=$(find release-assets -name sha256sums.txt | head -n 1)
+          BUILD_ENV=$(find release-assets -name build.env | head -n 1)
+          test -n "$MANIFEST" && test -n "$CHECKSUMS" && test -n "$BUILD_ENV"
+
+          # shellcheck disable=SC1090
+          source "$BUILD_ENV"
+
+          mkdir -p dist
+          cp "$(find release-assets -name "$IMAGE_NAME" | head -n 1)" "dist/$IMAGE_NAME"
+          cp "$(find release-assets -name "$STABLE_IMAGE_NAME" | head -n 1)" "dist/$STABLE_IMAGE_NAME"
+          cp "$CHECKSUMS" dist/sha256sums.txt
+          cp "$MANIFEST" dist/build-manifest.json
+
+          TAG="openwrt-${OPENWRT_VERSION}-${REQUEST_HASH:0:12}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "manifest=dist/build-manifest.json" >> "$GITHUB_OUTPUT"
+          echo "name=OpenWrt ${OPENWRT_VERSION} (${OPENWRT_TARGET}/${OPENWRT_PROFILE}) ${REQUEST_HASH:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.prep.outputs.tag }}
+          RELEASE_NAME: ${{ steps.prep.outputs.name }}
+        run: |
+          set -euo pipefail
+          MANIFEST="dist/build-manifest.json"
+          VERSION=$(jq -r '.version' "$MANIFEST")
+          TARGET=$(jq -r '.target' "$MANIFEST")
+          PROFILE=$(jq -r '.profile' "$MANIFEST")
+          FILESYSTEM=$(jq -r '.filesystem' "$MANIFEST")
+          REQUEST_HASH=$(jq -r '.request_hash' "$MANIFEST")
+          IMAGE_NAME=$(jq -r '.image_name' "$MANIFEST")
+          STABLE_IMAGE_NAME=$(jq -r '.stable_image_name' "$MANIFEST")
+          SHA256=$(jq -r '.sha256' "$MANIFEST")
+          SIZE=$(jq -r '.size' "$MANIFEST")
+          BUILD_AT=$(jq -r '.build_at' "$MANIFEST")
+
+          NOTES_FILE=$(mktemp)
+          {
+            echo "Automated OpenWrt image build (ASU)."
+            echo ""
+            echo "## Build metadata"
+            echo "- Version: \`$VERSION\`"
+            echo "- Target/profile: \`$TARGET/$PROFILE\`"
+            echo "- Filesystem: \`$FILESYSTEM\`"
+            echo "- Request hash: \`$REQUEST_HASH\`"
+            echo "- Built at: \`$BUILD_AT\`"
+            echo "- Image: \`$IMAGE_NAME\`"
+            echo "- Stable asset name: \`$STABLE_IMAGE_NAME\`"
+            echo "- SHA256: \`$SHA256\`"
+            echo "- Size: \`$SIZE\` bytes"
+            echo ""
+            echo "## Packages"
+            jq -r '.packages[] | "- \(.)"' "$MANIFEST"
+            echo ""
+            echo "## Verify"
+            echo '```sh'
+            echo "sha256sum -c sha256sums.txt"
+            echo '```'
+          } > "$NOTES_FILE"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets idempotently (clobber)."
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$RELEASE_NAME" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_NAME" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi

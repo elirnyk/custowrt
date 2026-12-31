@@ -1,0 +1,17 @@
+# Local build outputs / downloaded images
+/download/
+/dist/
+/release-assets/
+*.img
+*.img.gz
+*.bin
+*.tar
+*.tar.gz
+build-manifest.json
+sha256sums.txt
+/build.env
+/download/**/build.env
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
