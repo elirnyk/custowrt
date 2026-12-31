@@ -101,8 +101,10 @@ while :; do
     exit 1
   }
   STATUS=$(echo "$REQ" | jq -r '.status // empty')
+  DETAIL=$(echo "$REQ" | jq -r '.detail // empty')
+  QUEUE_POS=$(echo "$REQ" | jq -r '.queue_position // empty')
   ENQUEUE=$(echo "$REQ" | jq -r '.enqueued_at // empty')
-  log "Poll ${ATTEMPT}/${MAX_ATTEMPTS}: status=${STATUS} enqueued_at=${ENQUEUE}"
+  log "Poll ${ATTEMPT}/${MAX_ATTEMPTS}: status=${STATUS} detail=${DETAIL:-n/a} queue_position=${QUEUE_POS:-n/a} enqueued_at=${ENQUEUE}"
 
   if [[ "$STATUS" == "200" ]]; then
     break
@@ -147,7 +149,11 @@ IMAGE_PATH="$BUILD_DIR/$IMAGE_NAME"
 
 if [[ ! -f "$IMAGE_PATH" ]]; then
   log "Downloading image: $IMAGE_URL"
-  curl --fail-with-body -L -sS "$IMAGE_URL" -o "$IMAGE_PATH"
+  if ! curl --fail-with-body -L -sS "$IMAGE_URL" -o "$IMAGE_PATH"; then
+    rm -f "$IMAGE_PATH"
+    log "Download failed (ASU store may have expired for $REQ_HASH; wait for the job TTL to expire or change config to force a new build)"
+    exit 1
+  fi
 else
   log "Image already exists locally: $IMAGE_PATH"
 fi

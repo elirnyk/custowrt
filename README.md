@@ -41,7 +41,9 @@ Outputs are written to `download/<request_hash>/` and include:
 - `sha256sums.txt`
 - `build-manifest.json` (version, target/profile, request hash, image name, SHA256, size, package list)
 
-The script fails if the downloaded image SHA256 does not match the ASU-reported SHA256.
+The script fails if the downloaded image SHA256 does not match the ASU-reported SHA256. Polling logs include `status`, `detail`, `queue_position`, and `enqueued_at`.
+
+ASU's public build store is short-lived (typically a few hours; historically 24h, later reduced to ~3h), so download promptly and keep your own copy. If a cached build returns `status=200` but its store files have expired, the script reports a download failure; wait for the ASU job TTL to expire or change config to force a new build.
 
 ## GitHub Actions build / release
 
@@ -61,6 +63,7 @@ Publishing:
 - Publishes a GitHub Release tagged like `openwrt-<version>-<request-hash-prefix>`
 - Uploads assets: original image, `sha256sums.txt`, `build-manifest.json`, and the stable-named image copy
 - Release creation/upload is idempotent (existing releases are updated with `--clobber`)
+- The build step retries transient ASU queue/store timeouts up to 3 times (each polling window is ~30 min by default; job timeout is 180 min) and logs the ASU `queue_position` on every poll
 
 No secrets are required beyond the default `GITHUB_TOKEN`. Releases in a public repo are anonymously downloadable.
 

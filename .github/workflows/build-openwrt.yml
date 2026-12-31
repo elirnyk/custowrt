@@ -111,7 +111,8 @@ jobs:
     if: needs.resolve.outputs.should_build == 'true'
     permissions:
       contents: read
-    timeout-minutes: 60
+    # Allows multiple polling windows (each up to ~30 min) while staying well below the 6h Actions limit.
+    timeout-minutes: 180
     outputs:
       request_hash: ${{ steps.build.outputs.request_hash }}
       image_name: ${{ steps.build.outputs.image_name }}
@@ -137,10 +138,42 @@ jobs:
         shell: bash
         env:
           OPENWRT_VERSION: ${{ needs.resolve.outputs.version }}
+          BUILD_ATTEMPTS: "3"
         run: |
           set -euo pipefail
           chmod +x ./bld_openwrt.sh
-          ./bld_openwrt.sh "$OPENWRT_VERSION"
+
+          # Each attempt re-submits the same ASU request (ASU returns the same request_hash)
+          # and polls for up to MAX_ATTEMPTS * POLL_SECONDS. Retry to survive long ASU queues.
+          attempt=1
+          while (( attempt <= BUILD_ATTEMPTS )); do
+            echo "::group::ASU build attempt ${attempt}/${BUILD_ATTEMPTS}"
+            set +e
+            ./bld_openwrt.sh "$OPENWRT_VERSION" 2>&1 | tee "build-attempt-${attempt}.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            echo "::endgroup::"
+
+            if (( rc == 0 )); then
+              echo "ASU build succeeded on attempt ${attempt}"
+              break
+            fi
+
+            # Only retry transient ASU queue/store issues; fail fast on config/API errors.
+            if ! grep -Eq 'Timed out waiting for ASU build|Download failed' "build-attempt-${attempt}.log"; then
+              echo "::error::Non-transient ASU build failure (exit ${rc}); not retrying."
+              exit "$rc"
+            fi
+
+            if (( attempt == BUILD_ATTEMPTS )); then
+              echo "::error::ASU build failed after ${BUILD_ATTEMPTS} attempts (last exit ${rc})."
+              exit "$rc"
+            fi
+
+            echo "Transient ASU queue/store failure on attempt ${attempt}; retrying in 10s..."
+            attempt=$((attempt + 1))
+            sleep 10
+          done
 
           MANIFEST="download/build-manifest.json"
           test -f "$MANIFEST"
